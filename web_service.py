@@ -1,4 +1,7 @@
-"""Веб-сервис для загрузки видео и поиска его URL по названию компании."""
+"""Веб-сервис: загрузка видео и поиск его URL по названию компании,
+импорт компаний из CSV и чтение их данных (включая извлечённый Impressum)."""
+import csv
+import io
 import mimetypes
 import os
 import re
@@ -7,7 +10,7 @@ import time
 from urllib.parse import quote
 
 import psycopg2
-from flask import Flask, abort, g, jsonify, request, send_from_directory
+from flask import Flask, abort, g, jsonify, render_template_string, request, send_from_directory
 from psycopg2.extras import RealDictCursor
 
 import apply_zoom
@@ -16,6 +19,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
 # Результаты worker.py; отдаются по /media/processed/.
 PROCESSED_DIR = os.path.join(UPLOAD_DIR, "processed")
+# Таблица companies (Стажировочное задание 3); выполняется при старте.
+COMPANIES_SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
 
 DB_CONNECT_TIMEOUT_S = 10
 # Сколько ждать готовности базы при старте: 30 попыток по 2 с.
@@ -81,6 +86,8 @@ def _wait_for_db():
 
 def init_storage():
     os.makedirs(PROCESSED_DIR, exist_ok=True)
+    with open(COMPANIES_SCHEMA_FILE, encoding="utf-8") as schema_file:
+        companies_schema = schema_file.read()
     conn = _wait_for_db()
     try:
         with conn, conn.cursor() as cur:
@@ -88,6 +95,7 @@ def init_storage():
             # в PostgreSQL при гонке падает с UniqueViolation: блокировка до конца транзакции.
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('videos_schema'))")
             cur.execute(SCHEMA)
+            cur.execute(companies_schema)
     finally:
         conn.close()
 
@@ -298,6 +306,125 @@ def list_videos():
         )
         rows = cur.fetchall()
     return jsonify(rows)
+
+
+UPLOAD_COMPANIES_FORM = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Upload companies</title></head>
+<body>
+<h1>Upload companies CSV</h1>
+<form method="post" action="/upload_companies" enctype="multipart/form-data">
+    <input type="file" name="file" accept=".csv" required>
+    <button type="submit">Upload</button>
+</form>
+<p><a href="/companies">Companies</a></p>
+</body>
+</html>"""
+
+
+def _csv_value(row, key):
+    """Значение столбца CSV без окружающих пробелов; пустое — None."""
+    value = row.get(key)
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value or None
+
+
+@app.get("/upload_companies")
+def upload_companies_form():
+    return render_template_string(UPLOAD_COMPANIES_FORM)
+
+
+@app.post("/upload_companies")
+def upload_companies():
+    """Импорт CSV (UTF-8, разделитель ';'): upsert по company_name.
+
+    Обновляются только столбцы из CSV; status и извлечённые поля не трогаются.
+    """
+    file = request.files.get("file")
+    if file is None or not file.filename:
+        return _error(400, "file is required")
+    try:
+        text = file.read().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return _error(400, "CSV must be UTF-8 encoded")
+
+    reader = csv.DictReader(io.StringIO(text), delimiter=";", quotechar='"')
+    if reader.fieldnames:
+        # В образце заголовок заканчивается пробелом ("Web ").
+        reader.fieldnames = [name.strip() for name in reader.fieldnames]
+
+    imported = updated = total_rows = 0
+    with get_db() as conn, conn.cursor() as cur:
+        for row in reader:
+            company_name = (row.get("Company Name") or "").strip()
+            if not company_name:
+                continue
+            values = (
+                company_name,
+                _csv_value(row, "Language"),
+                _csv_value(row, "Country"),
+                _csv_value(row, "Postcode"),
+                _csv_value(row, "City"),
+                _csv_value(row, "Street"),
+                _csv_value(row, "HouseNo"),
+                _csv_value(row, "Web"),
+            )
+            cur.execute(
+                """
+                INSERT INTO companies
+                    (company_name, language, country, postcode, city, street, house_no, web)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (company_name) DO UPDATE SET
+                    language = EXCLUDED.language,
+                    country  = EXCLUDED.country,
+                    postcode = EXCLUDED.postcode,
+                    city     = EXCLUDED.city,
+                    street   = EXCLUDED.street,
+                    house_no = EXCLUDED.house_no,
+                    web      = EXCLUDED.web
+                RETURNING (xmax = 0) AS inserted
+                """,
+                values,
+            )
+            total_rows += 1
+            if cur.fetchone()["inserted"]:
+                imported += 1
+            else:
+                updated += 1
+
+    return jsonify({"imported": imported, "updated": updated, "total_rows": total_rows})
+
+
+@app.get("/companies")
+def list_companies():
+    """Все компании; ?status=N — фильтр по коду статуса."""
+    sql = "SELECT * FROM companies"
+    params = ()
+    status = request.args.get("status")
+    if status is not None:
+        try:
+            status = int(status)
+        except ValueError:
+            return _error(400, "status must be an integer")
+        sql += " WHERE status = %s"
+        params = (status,)
+    sql += " ORDER BY id"
+    with get_db().cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    return jsonify(rows)
+
+
+@app.get("/companies/<company_name>")
+def get_company(company_name):
+    with get_db().cursor() as cur:
+        cur.execute("SELECT * FROM companies WHERE company_name = %s", (company_name,))
+        row = cur.fetchone()
+    if row is None:
+        return _error(404, f"Company {company_name!r} not found")
+    return jsonify(row)
 
 
 def main():

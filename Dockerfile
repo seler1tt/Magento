@@ -21,7 +21,7 @@ RUN a2dissite 000-default && a2ensite video \
     && ln -sf /dev/stdout /var/log/apache2/access.log \
     && ln -sf /dev/stderr /var/log/apache2/error.log
 
-COPY web_service.py web_service.wsgi apply_zoom.py worker.py ./
+COPY web_service.py web_service.wsgi apply_zoom.py worker.py impressum.py enrich_companies.py schema.sql ./
 # Новый именованный том uploads получает владельца этой папки, и Apache (www-data) может в него писать.
 RUN mkdir -p uploads && chown www-data:www-data uploads
 

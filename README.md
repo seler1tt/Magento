@@ -14,6 +14,10 @@ Apache и PostgreSQL работают только внутри контейне
 | `docker-compose.yml` | сервисы `web`, `worker` и `db`, тома `db_data` и `uploads`, healthcheck базы |
 | `worker.py` | фоновая zoom-обработка: берёт видео со статусом `pending`, пишет результат в PostgreSQL |
 | `apply_zoom.py` | рендер zoom по sidecar `<видео>.zoom.json` через ffmpeg `zoompan` |
+| `schema.sql` | таблица `companies` (импорт из CSV и обогащение Impressum) |
+| `impressum.py` | извлечение текста Impressum, обрезка под бюджет токенов, клиент DeepSeek |
+| `enrich_companies.py` | обогащение компаний: поиск Impressum, извлечение реквизитов, запись в PostgreSQL |
+| `companies.csv` | образец CSV для импорта компаний |
 | `web_service.wsgi` | точка входа mod_wsgi |
 | `apache.conf` | VirtualHost: WSGI-приложение и раздача `/media/` из `uploads/` через Alias |
 | `.env.example` | образец настроек подключения к базе |
@@ -57,6 +61,75 @@ docker compose exec web curl http://localhost/videos
 ```
 
 Возвращённый `video_url` (`http://127.0.0.1:8000/media/Muster_GmbH.webm`) открывается и воспроизводится в браузере.
+
+## Компании: импорт CSV и обогащение Impressum
+
+Таблица `companies` создаётся при старте сервиса из `schema.sql` (идемпотентно, вместе с таблицей `videos`).
+CSV — UTF-8, разделитель `;`, квалификатор `"`. Обязательны `Company Name` (уникальный ключ) и `Web`;
+остальные столбцы сохраняются как переданы. Повторный импорт идемпотентен и не затирает результаты
+обогащения: обновляются только столбцы из CSV.
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/upload_companies` | форма загрузки CSV |
+| POST | `/upload_companies` | импорт/upsert CSV, ответ `{"imported": N, "updated": M, "total_rows": K}` |
+| GET | `/companies` | все компании в JSON (необязательно `?status=N`) |
+| GET | `/companies/<company_name>` | одна компания, 404 если не найдена |
+
+```powershell
+# в браузере: http://127.0.0.1:8000/upload_companies
+curl.exe -F "file=@companies.csv" http://127.0.0.1:8000/upload_companies
+curl.exe http://127.0.0.1:8000/companies
+curl.exe "http://127.0.0.1:8000/companies/ACME%20GmbH"
+curl.exe "http://127.0.0.1:8000/companies?status=0"
+```
+
+Статусы (`companies.status`):
+
+| Значение | Имя | Смысл |
+|---|---|---|
+| NULL | — | импортировано, ещё не обработано |
+| 0 | OK | Impressum разобран и адрес полный |
+| 1 | NO_IMPRESSUM_LINK_FOUND | на домашней странице нет ссылки Impressum/Imprint |
+| 2 | PARSING_FAILED | Impressum разобран, но поля не обнаружены |
+| 3 | ADDRESS_INCOMPLETE | поля есть, но postcode/city/street/house_no заполнены не все |
+| 4 | ERROR | недоступность, HTTP 4xx/5xx, ошибка DeepSeek API |
+| 5 | NO_WEBSITE | столбец `web` пуст |
+
+Ключ DeepSeek задаётся в `.env` (`DEEPSEEK_API_KEY`), compose передаёт его контейнеру `web`; модель —
+необязательная переменная `DEEPSEEK_MODEL` (по умолчанию `deepseek-chat`). Ключ в git не попадает.
+Адрес API по умолчанию — `https://api.deepseek.com/chat/completions`; для отладки его можно
+переопределить через `DEEPSEEK_API_URL` (совместимый OpenAI-эндпоинт, путь `.../chat/completions`).
+
+Обогащение — отдельная программа, веб-сервер ей не нужен: только доступ к PostgreSQL (те же `DB_*`, что
+у сервиса) и `DEEPSEEK_API_KEY`. Порт базы опубликован на хост именно для этого, поэтому скрипт
+запускается с хоста, как и требует задание:
+
+```powershell
+python enrich_companies.py
+python enrich_companies.py --company "ACME GmbH"
+python enrich_companies.py --limit 10
+python enrich_companies.py --status 0
+```
+
+Все параметры подключения берутся из окружения: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
+`DB_PASSWORD`, `DEEPSEEK_API_KEY`. Задайте их в `.env` (см. `.env.example`). Пример для хоста:
+`DB_HOST=127.0.0.1`, `DB_PORT=5432`. Порт, на котором compose публикует базу, задаётся через
+`DB_HOST_PORT` в `.env` (по умолчанию `5432`).
+
+Тот же скрипт можно запустить внутри compose-сети, тогда `DB_HOST=db`, `DB_PORT=5432` уже
+приходят из compose и менять ничего не нужно:
+
+```powershell
+docker compose run --rm web python enrich_companies.py
+```
+
+По умолчанию обрабатываются ещё не OK строки (`status IS NULL OR status <> 0`) в порядке `id`.
+Для каждой компании скрипт нормализует URL, проверяет `robots.txt` хоста (одна загрузка на домен за
+прогон; если обход запрещён — статус `4 ERROR`, данные строки не трогаются), ищет ссылку
+Impressum/Imprint, извлекает видимый текст, обрезает его до юридически значимого блока (якоря
+головы и хвоста, бюджет `MAX_TEXT_CHARS`), отправляет в DeepSeek в JSON-режиме и записывает реквизиты
+и `raw_json`. В лог выводятся размер текста и оценка токенов до/после обрезки.
 
 ## Zoom-обработка в сервисе
 
