@@ -222,3 +222,54 @@ python -m pytest
 ```powershell
 $env:ZOOM_SERVICE_URL = "http://127.0.0.1:8000"; python -m pytest tests/test_docker_integration.py
 ```
+
+## Браузерный агент: корзина Magento и скриншот оформления заказа
+
+`magento_cart_agent.py` читает `urls.txt` (один URL на строку, пустые строки и строки с `#` игнорируются,
+«голый» домен получает `https://`) и для каждого URL запускает собственный Chromium через Playwright с
+портом удалённой отладки. Browser-Use 1.0.6 подключается к этому же браузеру по CDP, агент (DeepSeek)
+сам определяет платформу и страницу, закрывает оверлеи, добавляет товар в корзину, проверяет её
+инструментом `verify_magento_cart` и доходит до формы адреса доставки, не заполняя её. Нужен Python 3.11+.
+
+```powershell
+pip install -r requirements.txt
+python -m playwright install chromium   # либо используйте установленный браузер: --channel chrome|msedge
+Copy-Item .env.example .env             # задайте DEEPSEEK_API_KEY
+python magento_cart_agent.py --urls urls.txt
+python magento_cart_agent.py --urls urls.txt --channel chrome --stop-on-success
+```
+
+Ключ DeepSeek читается из `DEEPSEEK_API_KEY` (окружение или `.env`), в git не попадает. Модель по умолчанию —
+`deepseek:deepseek-flash`.
+
+Для отладки можно использовать OpenRouter: ключ `OPENROUTER_API_KEY` (окружение или `.env`), запрос идёт на
+`https://openrouter.ai/api/v1`, а `DEEPSEEK_API_URL` на него не влияет. Имя модели задаётся через `--model`:
+
+```powershell
+python magento_cart_agent.py --urls urls.txt --llm openrouter --model deepseek/deepseek-chat
+```
+
+При `--llm auto` используется DeepSeek, если задан `DEEPSEEK_API_KEY` (или `--api-key`); иначе — OpenRouter,
+если задан `OPENROUTER_API_KEY`.
+
+| Флаг | Назначение |
+|---|---|
+| `--urls` | файл с URL (по умолчанию `urls.txt`) |
+| `--llm`, `--model`, `--api-key` | провайдер `auto\|deepseek\|openrouter\|openai\|anthropic\|google`, модель и ключ |
+| `--cdp-port` | порт удалённой отладки (по умолчанию `9222`) |
+| `--profile-dir` | профиль браузера; без него используется временный каталог, который удаляется после прогона |
+| `--channel`, `--executable-path` | установленный Chrome/Edge вместо Chromium Playwright |
+| `--headless`, `--proxy`, `--user-agent`, `--cookies`, `--stealth-js` | параметры браузера |
+| `--max-steps`, `--timeout` | бюджет агента на один URL |
+| `--stop-on-success` | остановиться после первой подтверждённой корзины (по умолчанию обрабатываются все URL) |
+| `--screenshot-dir`, `--output` | папка скриншотов (`checkout_screenshots/`) и JSON с результатами (`results.json`) |
+| `--env-file` | путь к `.env` |
+
+Важнейшие флаги дублируются переменными `MAGENTO_*` (см. `.env.example`).
+
+После каждого прогона агента скрипт сам заново читает `mage-cache-storage` (только со страниц хоста текущего
+URL) и не доверяет самодокладу агента. Для каждого URL в `results.json` записываются `url`, `platform`,
+`cloudflare`, `status`, `agent_success`, `error`, `final_result`, `cart` и `screenshot`. Статусы: `cart_ok`,
+`blocked_cloudflare`, `platform_mismatch` (не Magento: отсутствие `mage-cache-storage` не считается неудачей
+корзины), `cart_not_confirmed`, `error`. Скриншот формы оформления делает скрипт и сохраняет его в
+`checkout_screenshots/<NN>_<domain>.png`.

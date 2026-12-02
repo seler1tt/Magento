@@ -1,0 +1,9 @@
+# Пример файла URLs для magento_cart_agent.py
+# Одна строка — один URL. Пустые строки и строки с # игнорируются.
+# Строки без схемы автоматически получают https://.
+rupp-onlineshop.de
+samenfest.de
+schmuckshopping.de
+senso-care.de
+schoen-und-wieder.de
+semilac.de

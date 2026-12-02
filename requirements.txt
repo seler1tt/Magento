@@ -10,3 +10,6 @@ lxml>=4.9,<6
 # Built only inside the Linux web container (needs apache2-dev); skipped on the Windows host.
 mod-wsgi>=5,<6; sys_platform == "linux"
 pytest>=7,<9
+# Браузерный агент magento_cart_agent.py (Стажировочное задание 4); нужен Python 3.11+.
+browser-use==1.0.6; python_version >= "3.11"
+python-dotenv>=1.0,<2

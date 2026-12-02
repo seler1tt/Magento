@@ -183,3 +183,7 @@ cython_debug/
 uploads/
 videos.db
 videos.db-*
+
+# magento_cart_agent.py: скриншоты оформления заказа и JSON с результатами.
+checkout_screenshots/
+results.json
