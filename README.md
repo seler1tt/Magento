@@ -103,7 +103,7 @@ curl.exe "http://127.0.0.1:8000/companies?status=0"
 
 Обогащение — отдельная программа, веб-сервер ей не нужен: только доступ к PostgreSQL (те же `DB_*`, что
 у сервиса) и `DEEPSEEK_API_KEY`. Порт базы опубликован на хост именно для этого, поэтому скрипт
-запускается с хоста, как и требует задание:
+запускается с хоста:
 
 ```powershell
 python enrich_companies.py
@@ -273,3 +273,133 @@ URL) и не доверяет самодокладу агента. Для каж
 `blocked_cloudflare`, `platform_mismatch` (не Magento: отсутствие `mage-cache-storage` не считается неудачей
 корзины), `cart_not_confirmed`, `error`. Скриншот формы оформления делает скрипт и сохраняет его в
 `checkout_screenshots/<NN>_<domain>.png`.
+## Запись ввода адреса на оформлении заказа
+
+`capture_address_video.py` берёт компании, у которых ещё нет видео, при необходимости дополняет
+адрес из Impressum, проходит путь «сайт → товар → корзина → форма адреса»,
+включает запись ровно в момент появления формы адреса, вводит страну, индекс, город и улицу
+с расширением QWFV и загружает видео через `POST /upload`.
+
+### Установка расширения QWFV
+
+Распакуйте расширение в папку, где лежит `manifest.json` (папка `extensions/` в git не попадает):
+
+```powershell
+Invoke-WebRequest -Uri https://download.qaddress.com/test/qwfv-integration-chrome-extension-1.0.0.zip -OutFile qwfv.zip
+Expand-Archive -Path qwfv.zip -DestinationPath extensions\qwfv-integration-chrome-extension-1.0.0
+Test-Path extensions\qwfv-integration-chrome-extension-1.0.0\manifest.json
+```
+
+Расширение должно работать в том же браузере, который проходит оформление заказа. Chromium
+загружает распакованные расширения только в persistent-контексте (`launch_persistent_context`)
+и только в headed-режиме; инструмент запускает bundled Chromium Playwright с флагами
+`--disable-extensions-except` и `--load-extension`. Каталог `.chrome-profile` — это профиль
+Chromium: в нём живёт расширение и cookies. Профиль переиспользуется между запусками;
+удалите его (`Remove-Item -Recurse .chrome-profile`) для чистого состояния.
+
+### Запуск
+
+Стек `docker compose up` должен быть поднят (нужны PostgreSQL и `POST /upload` на `:8000`).
+
+```powershell
+pip install -r requirements.txt
+python -m playwright install chromium
+python capture_address_video.py --company "Muster-GmbH"
+python capture_address_video.py --limit 3
+```
+
+Для выбранной компании инструмент:
+
+1. Проверяет `postcode`, `city`, `street`, `house_no`. Если чего-то нет — запускает извлечение
+   Impressum (`enrich_companies.process_company`) и записывает недостающие поля.
+   Непустые значения не перезаписываются. Если адрес всё равно неполный — `status = 3`
+   (`ADDRESS_INCOMPLETE`), компания пропускается.
+2. Открывает сайт компании, закрывает cookie-баннеры, добавляет товар в корзину и нажимает
+   «Zur Kasse» / «Proceed to Checkout» (детерминированные селекторы Magento).
+3. Ждёт видимую форму адреса, прокручивает её в вид и только тогда вызывает
+   `page.screencast.show_actions(cursor="pointer", duration=600)` и
+   `page.screencast.start(path=...)` — видео начинается с формы адреса.
+4. Вводит адрес в порядке:
+   - страна `Deutschland` (значение проверяется до ввода адреса);
+   - клик по полю индекса и ввод `postcode`;
+   - ожидание автозаполнения города (опросы примерно раз в 100 мс);
+   - если город не заполнился — ввод по буквам с паузой 500–700 мс после каждой буквы,
+     проверка списка подсказок и выбор мышью; иначе город пропускается;
+   - улица по буквам с такой же паузой и выбором подсказки мышью;
+   - номер дома дописывается через пробел (`Main Street 12`) или в отдельное поле.
+   Заказ не отправляется, e-mail/имя/телефон не заполняются.
+5. Останавливает запись, загружает видео через `video_client.UploadVideo`, обновляет
+   `companies` (адрес, `status`, `updated_at = NOW()`) и пишет строку в результаты.
+
+### Универсальное определение полей адреса
+
+Поля ищутся не по одному жёсткому селектору, а по смыслу элемента: `autocomplete`, `name`,
+`id`, `label`, `placeholder` и тип. Кандидаты с `type=email/password/search` и словами
+`email`, `mail`, `username`, `login`, `phone`, `telefon`, `vorname`, `region` и т.п.
+отбрасываются, поэтому адрес не попадёт в поле e-mail, даже если оно видимо и стоит выше
+формы. Предпочтение отдаётся полю из той же формы, что индекс, город и улица; видимые поля
+важнее скрытых (например, `custom_attributes[tig_street]` вместо скрытого `street[0]`).
+Найденные элементы запоминаются стабильным селектором вида `#form [name="..."]`, который
+переживает перерисовку формы Magento при смене страны. Перед каждым вводом фокус
+принудительно ставится в выбранное поле. Поля адреса перед началом сценария очищаются:
+Magento сохраняет введённый адрес в `localStorage` (`checkout-data`) и восстанавливает его
+при следующем заходе — иначе город уже заполнен, автозаполнение после индекса не
+детектируется, а QWFV не показывает подсказки.
+
+### Результаты
+
+По умолчанию пишется `address_results.json`; после каждой компании файл перезаписывается.
+Ниже — реальный результат демонстрационного прогона: у компании были пусты поля адреса,
+поэтому сработал Impressum-фолбэк.
+
+```json
+[
+  {
+    "company_name": "Muster-GmbH",
+    "status": "ok",
+    "video_path": "video/address_Muster-GmbH.webm",
+    "video_url": "http://127.0.0.1:8000/media/Muster-GmbH.webm",
+    "address_source": "Impressum",
+    "country": "Deutschland",
+    "city_autofilled": false,
+    "street_suggested": true,
+    "error": null
+  }
+]
+```
+
+В полном `address_results.json` рядом с успешными записями остаются `status: "error"`:
+не-Magento сайты (Shopware/Shopify), HTTP 403/Cloudflare и адреса, которые QWFV не может
+подтвердить; `status: "address_incomplete"` — когда Impressum не дал полный адрес.
+
+`status`: `ok` — видео записано и загружено; `address_incomplete` — адрес не удалось дополнить
+(в БД `status = 3`); `error` — сбой пути корзина/чекаут, сценария, записи или загрузки
+(в БД `status = 4`; для пустого `web` — `status = 5`). `address_source`: `DB` — адрес уже был
+полным, `Impressum` — использовалось извлечение. `city_autofilled` — город заполнился
+после ввода индекса; `street_suggested` — улица выбрана из подсказок.
+
+| Флаг | Назначение |
+|---|---|
+| `--company` | обработать одну компанию |
+| `--limit N` | не более N компаний |
+| `--extension-dir` | распакованное расширение QWFV (по умолчанию `extensions/qwfv-integration-chrome-extension-1.0.0`) |
+| `--profile-dir` | persistent-профиль Chromium (по умолчанию `.chrome-profile`) |
+| `--server` | базовый URL сервиса для `POST /upload` (по умолчанию `http://127.0.0.1:8000`) |
+| `--video-dir` | папка видео (по умолчанию `video`) |
+| `--width`, `--height` | размер окна и записи (по умолчанию 1280×720) |
+| `--stop-on-first` | остановиться после первой обработанной компании |
+| `--output` | JSON с результатами (по умолчанию `address_results.json`) |
+| `--suggestion-selectors` | селекторы списка подсказок через запятую |
+| `--env-file` | путь к `.env` |
+
+Те же настройки читаются из `QWFV_*` (см. `.env.example`), подключение к базе — из `DB_*`.
+`DEEPSEEK_API_KEY` нужен только для Impressum-фолбэка; адрес API по умолчанию —
+`https://api.deepseek.com/chat/completions`, его можно переопределить через `DEEPSEEK_API_URL`.
+
+Сценарий адреса вынесен в `address_entry.py`: детектор подсказок ищет видимые
+`.q-autocomplete-suggestion`, `[role="option"]`, `[role="listbox"] li` и сравнивает текст/атрибут
+`val` с целевым значением без учёта регистра. Его тесты работают на локальном DOM:
+
+```powershell
+python -m pytest tests/test_address_entry.py tests/test_capture_address_video.py
+```

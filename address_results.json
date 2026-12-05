@@ -1,0 +1,46 @@
+[
+  {
+    "company_name": "rupp-onlineshop",
+    "status": "ok",
+    "video_path": "video\\address_rupp-onlineshop.webm",
+    "video_url": "http://127.0.0.1:8000/media/rupp-onlineshop.webm",
+    "address_source": "DB",
+    "country": "Deutschland",
+    "city_autofilled": false,
+    "street_suggested": true,
+    "error": null
+  },
+  {
+    "company_name": "samenfest",
+    "status": "address_incomplete",
+    "video_path": null,
+    "video_url": null,
+    "address_source": "DB",
+    "country": "",
+    "city_autofilled": false,
+    "street_suggested": false,
+    "error": "AddressScenarioError: city 'Freiburg' was not offered in the suggestion list"
+  },
+  {
+    "company_name": "schmuckshopping",
+    "status": "ok",
+    "video_path": "video\\address_schmuckshopping.webm",
+    "video_url": "http://127.0.0.1:8000/media/schmuckshopping.webm",
+    "address_source": "DB",
+    "country": "Deutschland",
+    "city_autofilled": true,
+    "street_suggested": true,
+    "error": null
+  },
+  {
+    "company_name": "senso-care",
+    "status": "address_incomplete",
+    "video_path": null,
+    "video_url": null,
+    "address_source": "Impressum",
+    "country": "",
+    "city_autofilled": false,
+    "street_suggested": false,
+    "error": "postcode/city/street/house_no could not be completed"
+  }
+]

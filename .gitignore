@@ -187,3 +187,7 @@ videos.db-*
 # magento_cart_agent.py: скриншоты оформления заказа и JSON с результатами.
 checkout_screenshots/
 results.json
+
+# Стажировочное задание 5: скачанное расширение и профиль Chromium — локальные артефакты.
+extensions/
+.chrome-profile/
