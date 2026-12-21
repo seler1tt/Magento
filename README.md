@@ -14,13 +14,14 @@ Apache и PostgreSQL работают только внутри контейне
 | `docker-compose.yml` | сервисы `web`, `worker` и `db`, тома `db_data` и `uploads`, healthcheck базы |
 | `worker.py` | фоновая zoom-обработка: берёт видео со статусом `pending`, пишет результат в PostgreSQL |
 | `apply_zoom.py` | рендер zoom по sidecar `<видео>.zoom.json` через ffmpeg `zoompan` |
-| `schema.sql` | таблица `companies` (импорт из CSV и обогащение Impressum) |
+| `schema.sql` | таблица `companies` (импорт из CSV и обогащение Impressum; `link_token`, `video_opened`) |
+| `make_video_links.py` | генерация, сохранение и вывод ссылок `/watch?id=<token>` на видео компаний |
 | `impressum.py` | извлечение текста Impressum, обрезка под бюджет токенов, клиент DeepSeek |
 | `enrich_companies.py` | обогащение компаний: поиск Impressum, извлечение реквизитов, запись в PostgreSQL |
 | `companies.csv` | образец CSV для импорта компаний |
 | `web_service.wsgi` | точка входа mod_wsgi |
 | `apache.conf` | VirtualHost: WSGI-приложение и раздача `/media/` из `uploads/` через Alias |
-| `.env.example` | образец настроек подключения к базе |
+| `.env.example` | образец настроек: подключение к базе, `VIDEO_LINK_SECRET`, `VIDEO_BASE_URL` и др. |
 
 ## Подготовка (Windows)
 
@@ -402,4 +403,75 @@ Magento сохраняет введённый адрес в `localStorage` (`che
 
 ```powershell
 python -m pytest tests/test_address_entry.py tests/test_capture_address_video.py
+```
+
+## Ссылки на видео: страница плеера `/watch`
+
+Видео компании открывается по ссылке `http://<host>/watch?id=<token>`. Настоящий последовательный `id`
+компании в URL не попадает: `token = HMAC-SHA256(VIDEO_LINK_SECRET, str(id))` (hex). Токен не содержит
+`id`, а без секрета нельзя вычислить токен соседнего `id` (простой `SHA256(id)` перебирается, поэтому
+не используется). Сервер проверяет токен поиском в базе (`companies.link_token`).
+
+### Настройка
+
+В `.env` (см. `.env.example`):
+
+| Переменная | Назначение |
+|---|---|
+| `VIDEO_LINK_SECRET` | **обязательно**, ключ HMAC — длинная случайная строка, в git не коммитится |
+| `VIDEO_BASE_URL` | базовый URL ссылок, которые печатает `make_video_links.py` (например, `http://localhost:8000`) |
+
+```powershell
+python -c "import secrets; print(secrets.token_hex(32))"   # значение для VIDEO_LINK_SECRET
+```
+
+Compose передаёт обе переменные контейнеру `web`; без `VIDEO_LINK_SECRET` `docker compose up` не стартует.
+Колонки `link_token` (`TEXT UNIQUE`, `NULL` — ссылки ещё нет) и `video_opened` (`INTEGER`, по умолчанию `0`)
+добавляются в `companies` при старте сервиса из `schema.sql` (идемпотентно).
+
+### Генерация ссылок
+
+```powershell
+python make_video_links.py                                  # все компании с видео и без токена
+python make_video_links.py --company "ACME GmbH"
+python make_video_links.py --base-url http://localhost:8000
+python make_video_links.py --force                          # пересоздать все токены
+# внутри compose-сети:
+docker compose exec web python make_video_links.py
+```
+
+Для каждой компании, у которой есть видео (`JOIN videos`) и ещё нет `link_token` (с `--force` — для
+всех), скрипт вычисляет токен, сохраняет его в `companies.link_token` и печатает
+`<base-url>/watch?id=<token>`. `--base-url` по умолчанию берётся из `VIDEO_BASE_URL`. Повторный запуск
+идемпотентен: компании с токеном пропускаются. Смена `VIDEO_LINK_SECRET` делает все старые ссылки
+недействительными — после неё запустите `python make_video_links.py --force`.
+
+### Эндпоинты
+
+| Метод | Путь | Ответ |
+|---|---|---|
+| GET | `/watch?id=<token>` | HTML-страница с `<video controls>` этой компании; нет `id` — `400`; неизвестный токен — `404` |
+| POST | `/watch_progress` | JSON `{"token": "<link_token>", "seconds": <float>}`; неизвестный токен — `404` |
+
+Страница плеера — нативный `<video>` (без сторонних плееров и фреймворков), `src` — `videos.video_url`
+компании, `type` определяется по расширению (`.webm` → `video/webm`, `.mp4` → `video/mp4`). Видео отдаёт
+Apache через `Alias /media/` (поддерживает Range-запросы, перемотка работает). Ответ `404` одинаков для
+неверного токена и для компании без видео.
+
+**Учёт просмотра.** Небольшой скрипт на vanilla JS считает только реальное время воспроизведения:
+таймер идёт с `play`/`playing` и останавливается на `pause`, `seeking`, `waiting` и `ended`. Время
+отправляется через `navigator.sendBeacon` в `/watch_progress` по окончании видео и при закрытии
+вкладки (`pagehide`), в том числе посреди воспроизведения. Сервер засчитывает только просмотры
+длиннее 5 секунд (значения больше суток игнорируются) и хранит в `companies.video_opened`
+самый долгий просмотр: `GREATEST(video_opened, seconds)` — короткий просмотр не затирает длинный,
+просмотры не суммируются.
+
+**Финальный экран.** По окончании видео под плеером появляется ссылка «Try our Demo Shop» на
+`https://demo.magento.qaddress.com` (без автоперехода).
+
+```powershell
+curl.exe -i "http://127.0.0.1:8000/watch"                    # 400
+curl.exe -i "http://127.0.0.1:8000/watch?id=wrong"           # 404
+curl.exe -i "http://127.0.0.1:8000/watch?id=<token>"         # 200, HTML с <video controls>
+curl.exe http://127.0.0.1:8000/companies                    # video_opened у каждой компании
 ```

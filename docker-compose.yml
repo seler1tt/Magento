@@ -12,7 +12,12 @@ services:
       - "8000:80"
     volumes:
       - uploads:/app/uploads
-    environment: *db-env
+    environment:
+      <<: *db-env
+      # Ключ HMAC для ссылок /watch?id=... (make_video_links.py): реальное значение только в .env.
+      VIDEO_LINK_SECRET: ${VIDEO_LINK_SECRET:?VIDEO_LINK_SECRET is not set, copy .env.example to .env}
+      # Внешний адрес сервиса для ссылок, которые печатает make_video_links.py.
+      VIDEO_BASE_URL: ${VIDEO_BASE_URL:-}
     depends_on:
       db:
         condition: service_healthy

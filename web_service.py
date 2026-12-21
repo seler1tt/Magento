@@ -1,7 +1,11 @@
 """Веб-сервис: загрузка видео и поиск его URL по названию компании,
-импорт компаний из CSV и чтение их данных (включая извлечённый Impressum)."""
+импорт компаний из CSV и чтение их данных (включая извлечённый Impressum),
+страница плеера /watch?id=<token> и учёт времени просмотра."""
 import csv
+import hashlib
+import hmac
 import io
+import math
 import mimetypes
 import os
 import re
@@ -19,7 +23,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
 # Результаты worker.py; отдаются по /media/processed/.
 PROCESSED_DIR = os.path.join(UPLOAD_DIR, "processed")
-# Таблица companies (Стажировочное задание 3); выполняется при старте.
+# Таблица companies; выполняется при старте.
 COMPANIES_SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
 
 DB_CONNECT_TIMEOUT_S = 10
@@ -29,6 +33,10 @@ DB_WAIT_DELAY_S = 2
 MAX_UPLOAD_BYTES = 1024 ** 3
 DEFAULT_EXTENSION = ".webm"
 VIDEO_EXTENSIONS = {".webm", ".mp4", ".m4v", ".mkv", ".mov", ".avi", ".ogv"}
+# засчитываются только просмотры длиннее 5 с;
+# больше суток — заведомо неверное значение, оно игнорируется.
+MIN_VIEW_SECONDS = 5
+MAX_VIEW_SECONDS = 24 * 3600
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
@@ -425,6 +433,139 @@ def get_company(company_name):
     if row is None:
         return _error(404, f"Company {company_name!r} not found")
     return jsonify(row)
+
+
+def make_link_token(company_id):
+    """Токен ссылки /watch?id=...: HMAC-SHA256 от id компании с ключом VIDEO_LINK_SECRET (hex).
+
+    Простой SHA256(id) любой посчитает для соседних id, а без секрета токен для них не вычислить.
+    Токен не содержит id, поэтому id из URL не извлечь."""
+    secret = os.environ.get("VIDEO_LINK_SECRET", "")
+    if not secret:
+        raise RuntimeError("VIDEO_LINK_SECRET is not set")
+    return hmac.new(secret.encode("utf-8"), str(company_id).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+WATCH_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ company_name }} — video</title>
+</head>
+<body>
+  <video id="player" width="640" height="360" controls>
+    <source src="{{ video_url }}" type="{{ mime_type }}">
+    Your browser does not support HTML5 video.
+  </video>
+
+  <div id="endscreen" hidden>
+    <a href="https://demo.magento.qaddress.com" target="_blank" rel="noopener">
+      Try our Demo Shop
+    </a>
+  </div>
+
+  <script>
+    const TOKEN_FROM_URL = {{ token|tojson }};
+    let watched = 0, lastTs = null;
+    const video = document.getElementById('player');
+
+    // Считается только время воспроизведения: пауза, перемотка и буферизация останавливают таймер.
+    function start() { if (lastTs === null) { lastTs = Date.now(); } }
+    function stop() { if (lastTs !== null) { watched += (Date.now() - lastTs) / 1000; lastTs = null; } }
+
+    video.addEventListener('play', start);
+    // После буферизации и перемотки воспроизведение продолжается событием playing, а не play.
+    video.addEventListener('playing', start);
+    video.addEventListener('pause', stop);
+    video.addEventListener('seeking', stop);
+    video.addEventListener('waiting', stop);
+    video.addEventListener('ended', () => { stop(); report(); showEndScreen(); });
+    window.addEventListener('pagehide', report);
+
+    function report() {
+      // Вкладку могут закрыть посреди воспроизведения: текущий отрезок тоже входит в отчёт.
+      const seconds = watched + (lastTs !== null ? (Date.now() - lastTs) / 1000 : 0);
+      if (seconds <= 0) return;
+      // sendBeacon не отменяется при выгрузке страницы, в отличие от обычного fetch/XHR.
+      navigator.sendBeacon('/watch_progress',
+        JSON.stringify({ token: TOKEN_FROM_URL, seconds: Math.round(seconds * 10) / 10 }));
+    }
+
+    function showEndScreen() {
+      document.getElementById('endscreen').hidden = false;
+    }
+  </script>
+</body>
+</html>"""
+
+
+@app.get("/watch")
+def watch():
+    """Страница HTML5-плеера: ?id=<link_token>. Настоящий id компании в URL и на странице не появляется."""
+    token = (request.args.get("id") or "").strip()
+    if not token:
+        return _error(400, "id is required")
+    with get_db().cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.id, c.company_name, v.video_url
+            FROM companies c
+            JOIN videos v ON v.company_name = c.company_name
+            WHERE c.link_token = %s
+            """,
+            (token,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        # Одинаковый ответ и для неверного токена, и для компании без видео.
+        return _error(404, "link invalid or unknown")
+    return render_template_string(
+        WATCH_PAGE,
+        company_name=row["company_name"],
+        video_url=row["video_url"],
+        # .webm -> video/webm, .mp4 -> video/mp4: неверный type — и плеер ничего не покажет.
+        mime_type=mimetypes.guess_type(row["video_url"])[0],
+        token=token,
+    )
+
+
+@app.post("/watch_progress")
+def watch_progress():
+    """Время просмотра от страницы /watch: {"token": "<link_token>", "seconds": <float>}.
+
+    video_opened хранит самый долгий просмотр: GREATEST не даёт короткому просмотру затереть
+    длинный, и просмотры не суммируются."""
+    # sendBeacon со строкой отправляет Content-Type text/plain, поэтому JSON разбирается независимо от типа.
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        return _error(400, "JSON body is required")
+    token = data.get("token")
+    seconds = data.get("seconds")
+    if not isinstance(token, str) or not token.strip():
+        return _error(400, "token is required")
+    # bool в Python — подкласс int; NaN и Infinity json.loads пропускает.
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, (int, float))
+        or not math.isfinite(seconds)
+        or seconds < 0
+    ):
+        return _error(400, "seconds must be a finite non-negative number")
+    # Порог проверяется здесь, а не только в браузере: клиенту доверять нельзя.
+    if seconds <= MIN_VIEW_SECONDS or seconds > MAX_VIEW_SECONDS:
+        return jsonify({"stored": False})
+    with get_db() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE companies
+            SET video_opened = GREATEST(video_opened, %s), updated_at = NOW()
+            WHERE link_token = %s
+            """,
+            (seconds, token.strip()),
+        )
+        if cur.rowcount == 0:
+            return _error(404, "link invalid or unknown")
+    return jsonify({"stored": True})
 
 
 def main():
