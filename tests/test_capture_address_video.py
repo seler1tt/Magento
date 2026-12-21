@@ -369,32 +369,6 @@ def test_is_cloudflare_detects_challenge_title():
     assert not cav.is_cloudflare(_FakeTitlePage("Samenfest"))
 
 
-class _FakeLink:
-    def __init__(self, href):
-        self.href = href
-
-    def get_attribute(self, name):
-        return self.href
-
-    def click(self, timeout=None):
-        raise AssertionError("click must not be used when href is available")
-
-
-class _FakeNavPage:
-    def __init__(self):
-        self.url = "https://shop.example/catalog"
-        self.goto_url = None
-
-    def goto(self, url, wait_until=None, timeout=None):
-        self.goto_url = url
-
-
-def test_open_product_link_navigates_by_href():
-    page = _FakeNavPage()
-    assert cav._open_product_link(page, _FakeLink("/product.html"), 1000) is True
-    assert page.goto_url == "https://shop.example/product.html"
-
-
 def test_known_overlay_selectors_are_covered():
     assert "[data-testid='uc-accept-all-button']" in cav.COOKIE_BUTTON_SELECTORS
     assert "Bestätigen" in cav.AGE_TEXTS
@@ -480,6 +454,130 @@ document.getElementById('product-addtocart-button').addEventListener('click', ()
   <select name="country_id"><option value="DE">Deutschland</option></select>
   <input name="postcode"><input name="city"><input name="street[0]">
 </form>""",
+    # aquaterra24.de: кнопка «в корзину» в листинге у товара с обязательной
+    # опцией не кладёт его в корзину, а уводит на карточку (?options=cart).
+    "/listing-options.html": """<!doctype html>
+<div class="product-item-info">
+  <a class="product-item-link" href="/configurable.html">Nekton</a>
+  <button class="action tocart" onclick="location.href='/configurable.html?options=cart'">In den Warenkorb</button>
+</div>""",
+    "/configurable.html": """<!doctype html>
+<form id="product_addtocart_form">
+  <select id="attribute149" class="super-attribute-select" name="super_attribute[149]">
+    <option value="">Option auswählen...</option>
+    <option value="1">35gr</option>
+    <option value="2">75gr</option>
+  </select>
+  <button id="product-addtocart-button" type="button">In den Warenkorb</button>
+</form>
+<script>
+document.getElementById('product-addtocart-button').addEventListener('click', () => {
+  if (!document.getElementById('attribute149').value) return;  // «Pflichtfeld»
+  %(add_to_cart)s
+});
+</script>""",
+    # autolockde.de: кнопка скрыта, пока не выбрана опция.
+    "/wizard.html": """<!doctype html>
+<form id="product_addtocart_form">
+  <select name="super_attribute[157]"
+          onchange="document.getElementById('product-addtocart-button').style.display = this.value ? '' : 'none'">
+    <option value="">Wählen Sie eine Option...</option>
+    <option value="1">1 Schloss</option>
+  </select>
+  <button id="product-addtocart-button" type="button" style="display:none">In den Warenkorb</button>
+</form>
+<script>
+document.getElementById('product-addtocart-button').addEventListener('click', () => { %(add_to_cart)s });
+</script>""",
+    # avantisport.de: размер выбирается swatch-кнопками Luma, а не <select>.
+    "/swatch.html": """<!doctype html>
+<div class="product-info-main">
+  <form id="product_addtocart_form">
+    <div class="swatch-attribute size">
+      <span class="swatch-attribute-label">Größe</span>
+      <div class="swatch-option text disabled" role="option">XS</div>
+      <div class="swatch-option text" role="option">S</div>
+      <div class="swatch-option text" role="option">M</div>
+    </div>
+    <button id="product-addtocart-button" type="button">Im Einkaufskorb</button>
+  </form>
+</div>
+<script>
+document.querySelectorAll('.swatch-option:not(.disabled)').forEach(option => option.addEventListener('click', () => {
+  document.querySelectorAll('.swatch-option').forEach(other => other.classList.remove('selected'));
+  option.classList.add('selected');
+}));
+document.getElementById('product-addtocart-button').addEventListener('click', () => {
+  if (!document.querySelector('.swatch-option.selected')) return;
+  %(add_to_cart)s
+});
+</script>""",
+    # atlanta-bikes.de: товар продаётся только у дилера — кнопки покупки нет.
+    "/listing-dealer.html": """<!doctype html>
+<div class="product-item-info"><a class="product-item-link" href="/dealer-only.html">Atlanta Chic</a></div>
+<div class="product-item-info"><a class="product-item-link" href="/product.html">Test product</a></div>""",
+    "/listing-dealers-only.html": """<!doctype html>
+<div class="product-item-info"><a class="product-item-link" href="/dealer-only.html">Atlanta Chic</a></div>
+<div class="product-item-info"><a class="product-item-link" href="/dealer-only-2.html">Atlanta Hit</a></div>""",
+    "/dealer-only.html": """<!doctype html>
+<form id="product_addtocart_form">
+  <select name="super_attribute[174]"><option value="">Wählen...</option><option value="1">45 cm</option></select>
+</form>
+<a class="action primary" href="/haendler.html">Händler-Übersicht</a>""",
+    "/dealer-only-2.html": """<!doctype html>
+<form id="product_addtocart_form"></form>
+<a class="action primary" href="/haendler.html">Händler-Übersicht</a>""",
+    # auto-eder.de: скрытые плитки, первая ведёт на чужой сайт.
+    "/listing-external.html": """<!doctype html>
+<div class="product-item-info" style="display:none">
+  <a href="https://example.invalid/gebraucht-ford-tourneo">Ford Tourneo</a>
+  <a href="/product.html">Test product</a>
+</div>""",
+    # avantisport.de: на главной товаров нет, поиск «a» отвечает ошибкой,
+    # товары есть в категории из главного меню.
+    "/no-products.html": """<!doctype html>
+<nav class="navigation"><ul>
+  <li><a class="level-top" href="/">Start</a></li>
+  <li><a class="level-top" href="/customer/account/login/">Einloggen</a></li>
+  <li><a class="level-top" href="/category.html">Herren</a></li>
+</ul></nav>
+<form action="/catalogsearch/result/"><input id="search" name="q"></form>""",
+    # artflash.de: в меню только страницы без товаров.
+    "/menu-without-products.html": """<!doctype html>
+<nav class="navigation"><a class="level-top" href="/about.html">Über uns</a></nav>""",
+    "/about.html": "<!doctype html><p>Über uns</p>",
+    "/category.html": """<!doctype html>
+<ol class="product-items"><li class="product-item"><div class="product-item-info">
+  <a class="product-item-link" href="/product.html">Shirt</a>
+</div></li></ol>""",
+    # Корзина без мини-корзины: «Zur Kasse» ведёт на чекаут, где баннер
+    # согласия появляется уже после загрузки (как Amasty на autozubehoer-klemm.de).
+    "/cart-banner.html": """<!doctype html>
+<button data-role="proceed-to-checkout" onclick="location.href='/checkout-banner.html'">Zur Kasse</button>""",
+    "/checkout-banner.html": """<!doctype html>
+<form id="shipping">
+  <select name="country_id"><option value="DE">Deutschland</option></select>
+  <input name="postcode"><input name="city"><input name="street[0]">
+</form>
+<script>
+setTimeout(() => {
+  const banner = document.createElement('aside');
+  banner.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6)';
+  banner.innerHTML = '<div style="background:#fff;width:320px;margin:120px auto">' +
+    '<button id="accept">Cookies akzeptieren</button></div>';
+  document.body.appendChild(banner);
+  document.getElementById('accept').onclick = () => { window.__accepted = true; banner.remove(); };
+}, 500);
+</script>""",
+}
+# Добавление в корзину на фейковой карточке — как у Magento: корзина
+# в mage-cache-storage и переход на страницу корзины.
+_ADD_TO_CART_JS = """localStorage.setItem('mage-cache-storage', JSON.stringify({
+    cart: {summary_count: 1, items: [{item_id: 1}], subtotalAmount: 10}
+  }));
+  location.href = '/cart.html';"""
+FAKE_PAGES = {
+    path: body.replace("%(add_to_cart)s", _ADD_TO_CART_JS) for path, body in FAKE_PAGES.items()
 }
 
 
@@ -534,3 +632,247 @@ def test_open_product_to_checkout_reaches_address_form(browser, shop_url):
         assert page.locator('select[name="country_id"]').is_visible()
     finally:
         page.close()
+
+
+# --- Баннеры согласия на cookie и клик сквозь оверлей ------------------------
+# Разметка повторяет то, что встретилось на тестовых магазинах: баннер
+# появляется через 1.5–2.5 с после загрузки, кнопки называются по-разному,
+# перед баннером в DOM сотни скрытых элементов с «cookie» в классе.
+
+@pytest.fixture
+def blank_page(browser):
+    page = browser.new_page()
+    try:
+        yield page
+    finally:
+        page.close()
+
+
+def _banner(buttons_html, extra=""):
+    """Фиксированный баннер внизу экрана; кнопки пишут свой id в window.__clicks."""
+    return """<!doctype html><body><p>Shop</p>%s
+<div id="banner" style="position:fixed;left:0;right:0;bottom:0;height:140px;background:#eee">
+  <p>Wir verwenden Cookies.</p>%s
+</div>
+<script>
+window.__clicks = [];
+document.querySelectorAll('#banner [data-id]').forEach(el => el.addEventListener('click', e => {
+  e.preventDefault();
+  window.__clicks.push(el.dataset.id);
+}));
+</script></body>""" % (extra, buttons_html)
+
+
+def test_dismiss_overlays_waits_for_banner_that_appears_after_load(blank_page):
+    blank_page.set_content("""<!doctype html><body><p>Shop</p><script>
+setTimeout(() => {
+  const banner = document.createElement('div');
+  banner.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:120px;background:#eee';
+  banner.innerHTML = '<p>Wir verwenden Cookies</p><button id="accept">Alle akzeptieren</button>';
+  document.body.appendChild(banner);
+  document.getElementById('accept').onclick = () => { window.__accepted = true; banner.remove(); };
+}, 1200);
+</script></body>""")
+    cav.dismiss_overlays(blank_page)
+    assert blank_page.evaluate("window.__accepted === true")
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Alle Cookies akzeptieren",
+        "Cookies akzeptieren",
+        "Alle zulassen",
+        "Accept all cookies",
+        "Akzeptieren und schließen",
+    ],
+)
+def test_dismiss_overlays_accepts_common_wordings(blank_page, label):
+    blank_page.set_content(_banner('<button data-id="accept">%s</button>' % label))
+    cav.dismiss_overlays(blank_page)
+    assert blank_page.evaluate("window.__clicks") == ["accept"]
+
+
+def test_dismiss_overlays_reaches_link_button_behind_many_hidden_cookie_elements(blank_page):
+    hidden = '<div class="cookie-details" style="display:none"></div>' * 8
+    blank_page.set_content(
+        _banner('<a href="#" data-id="accept">Alle akzeptieren</a>', extra=hidden)
+    )
+    cav.dismiss_overlays(blank_page)
+    assert blank_page.evaluate("window.__clicks") == ["accept"]
+
+
+def test_dismiss_overlays_never_rejects_or_opens_settings(blank_page):
+    blank_page.set_content(
+        _banner(
+            '<button data-id="reject">Alle ablehnen</button>'
+            '<button data-id="settings">Einstellungen</button>'
+            '<button data-id="selection">Auswahl akzeptieren</button>'
+            '<button data-id="accept">Alle akzeptieren</button>'
+        )
+    )
+    cav.dismiss_overlays(blank_page)
+    assert blank_page.evaluate("window.__clicks") == ["accept"]
+
+
+def test_dismiss_overlays_closes_amasty_gdpr_modal(blank_page):
+    # Amasty GDPR Cookie: у кнопки «разрешить» бывает текст «Einstellungen
+    # speichern» (atlanta-bikes.de) — поэтому распознаём её по классу -allow.
+    # Перед видимым окном — скрытый шаблон окна настроек с такой же кнопкой.
+    blank_page.set_content("""<!doctype html><body>
+<aside class="amgdprcookie-settings-template" style="display:none">
+  <button class="amgdprcookie-button -allow -save" data-id="hidden-allow">Speichern</button>
+</aside>
+<aside class="modal-popup amgdprcookie-modal-container _show"
+       style="position:fixed;inset:0;background:#fff">
+  <button class="amgdprcookie-button -allow -save" data-id="allow">Einstellungen speichern</button>
+  <button class="amgdprcookie-button -settings" data-id="settings">Sondereinstellungen</button>
+  <button class="amgdprcookie-button -decline" data-id="decline">Cookies ablehnen</button>
+</aside>
+<script>
+window.__clicks = [];
+document.querySelectorAll('aside button').forEach(el => el.addEventListener('click', () => {
+  window.__clicks.push(el.dataset.id);
+  if (el.dataset.id === 'allow') document.querySelector('aside').style.display = 'none';
+}));
+</script></body>""")
+    cav.dismiss_overlays(blank_page)
+    assert blank_page.evaluate("window.__clicks") == ["allow"]
+
+
+def test_dismiss_overlays_reaches_banner_in_open_shadow_root(blank_page):
+    blank_page.set_content("""<!doctype html><body><div id="cmp-root"></div><script>
+const root = document.getElementById('cmp-root').attachShadow({mode: 'open'});
+root.innerHTML = '<div style="position:fixed;left:0;right:0;bottom:0;height:120px;background:#eee">' +
+  '<button id="accept">Alle akzeptieren</button></div>';
+root.getElementById('accept').onclick = () => { window.__accepted = true; };
+</script></body>""")
+    cav.dismiss_overlays(blank_page)
+    assert blank_page.evaluate("window.__accepted === true")
+
+
+def test_dismiss_overlays_ignores_accept_button_outside_a_banner(blank_page):
+    # Обычная кнопка в содержимом страницы (например, условия в форме) — не баннер.
+    blank_page.set_content("""<!doctype html><body><form>
+  <p>Allgemeine Geschäftsbedingungen</p>
+  <button type="button" onclick="window.__clicks.push('terms')">Akzeptieren</button>
+</form><script>window.__clicks = [];</script></body>""")
+    cav.dismiss_overlays(blank_page)
+    assert blank_page.evaluate("window.__clicks") == []
+
+
+BLOCKED_BUTTON = """<!doctype html><body>
+<button id="target" style="margin:200px" onclick="window.__trusted = event.isTrusted">In den Warenkorb</button>
+%s
+</body>"""
+
+
+def test_click_or_js_closes_blocking_banner_and_clicks_for_real(blank_page, monkeypatch):
+    monkeypatch.setattr(cav, "CLICK_TIMEOUT_MS", 1000, raising=False)
+    blank_page.set_content(BLOCKED_BUTTON % """
+<div class="cookie-layer" style="position:fixed;inset:0;background:rgba(0,0,0,.5)">
+  <div style="background:#fff;width:300px;margin:60px auto">
+    <button onclick="this.closest('.cookie-layer').remove()">Alle Cookies akzeptieren</button>
+  </div>
+</div>""")
+    assert cav._click_or_js(blank_page.locator("#target")) is True
+    # isTrusted === true только у настоящего клика мышью, а не у el.click().
+    assert blank_page.evaluate("window.__trusted") is True
+
+
+def test_click_or_js_falls_back_to_dom_click_when_overlay_cannot_be_closed(blank_page, monkeypatch):
+    monkeypatch.setattr(cav, "CLICK_TIMEOUT_MS", 500, raising=False)
+    monkeypatch.setattr(cav, "OVERLAY_WAIT_MS", 300, raising=False)
+    blank_page.set_content(
+        BLOCKED_BUTTON % '<div style="position:fixed;inset:0;background:rgba(0,0,0,.5)"></div>'
+    )
+    assert cav._click_or_js(blank_page.locator("#target")) is True
+    assert blank_page.evaluate("window.__trusted") is False
+
+
+def test_go_to_checkout_closes_banner_shown_on_checkout_page(browser, shop_url):
+    page = browser.new_page()
+    try:
+        page.goto(shop_url + "/cart-banner.html")
+        cav.go_to_checkout(page)
+        assert page.evaluate("window.__accepted === true")
+    finally:
+        page.close()
+
+
+# --- Товар в корзину: как в задании 4 ---------------------------------------
+# «Со страницы товара нажмите Add to Cart; из листинга/с главной сначала
+# откройте товар; выберите обязательные опции (размер, цвет, …)».
+
+@pytest.fixture
+def fast_flow(monkeypatch):
+    """Короткие ожидания: на локальных страницах баннеров и медленной загрузки нет."""
+    for name, value in (
+        ("FIRST_OVERLAY_WAIT_MS", 200),
+        ("OVERLAY_WAIT_MS", 200),
+        ("PRODUCT_LINK_TIMEOUT_MS", 1000),
+        ("ADD_TO_CART_TIMEOUT_MS", 1000),
+    ):
+        monkeypatch.setattr(cav, name, value, raising=False)
+
+
+def _reaches_address_form(browser, url):
+    page = browser.new_page()
+    try:
+        cav.open_product_to_checkout(page, url)
+        return page.locator('input[name="postcode"]').is_visible()
+    finally:
+        page.close()
+
+
+def test_listing_opens_product_page_and_selects_required_option(browser, shop_url, fast_flow):
+    assert _reaches_address_form(browser, shop_url + "/listing-options.html")
+
+
+def test_option_is_selected_before_waiting_for_hidden_add_to_cart_button(browser, shop_url, fast_flow):
+    assert _reaches_address_form(browser, shop_url + "/wizard.html")
+
+
+def test_swatch_option_is_selected(browser, shop_url, fast_flow):
+    assert _reaches_address_form(browser, shop_url + "/swatch.html")
+
+
+def test_next_product_is_tried_when_first_cannot_be_bought(browser, shop_url, fast_flow):
+    assert _reaches_address_form(browser, shop_url + "/listing-dealer.html")
+
+
+def test_product_links_to_other_sites_are_never_opened(browser, shop_url, fast_flow):
+    page = browser.new_page()
+    requested = []
+    page.on("request", lambda request: requested.append(request.url))
+    try:
+        cav.open_product_to_checkout(page, shop_url + "/listing-external.html")
+        assert page.locator('input[name="postcode"]').is_visible()
+    finally:
+        page.close()
+    assert not [url for url in requested if "example.invalid" in url]
+
+
+def test_category_from_main_menu_is_used_when_start_page_has_no_products(browser, shop_url, fast_flow):
+    assert _reaches_address_form(browser, shop_url + "/no-products.html")
+
+
+def test_error_names_every_product_that_could_not_be_added(browser, shop_url, fast_flow):
+    page = browser.new_page()
+    try:
+        with pytest.raises(cav.CheckoutFlowError) as error:
+            cav.open_product_to_checkout(page, shop_url + "/listing-dealers-only.html")
+    finally:
+        page.close()
+    assert "/dealer-only.html" in str(error.value)
+    assert "/dealer-only-2.html" in str(error.value)
+
+
+def test_error_without_product_links_names_the_start_page(browser, shop_url, fast_flow):
+    page = browser.new_page()
+    try:
+        with pytest.raises(cav.CheckoutFlowError) as error:
+            cav.open_product_to_checkout(page, shop_url + "/menu-without-products.html")
+    finally:
+        page.close()
+    assert "/menu-without-products.html" in str(error.value)

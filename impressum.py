@@ -14,7 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 
 # Бюджет входного текста: ~2000 токенов по эвристике tokens ≈ len(text) // 4.
-MAX_TEXT_CHARS = 1000
+MAX_TEXT_CHARS = 1500
 # Сколько символов оставить после последнего юридического сигнала; HEAD_MARGIN — запас
 # перед первым данным, когда заголовок раздела на странице не найден.
 HEAD_MARGIN = 200

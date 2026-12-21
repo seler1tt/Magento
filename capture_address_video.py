@@ -12,6 +12,7 @@
     python capture_address_video.py [--company "ACME GmbH"] [--limit N]
 """
 import argparse
+import itertools
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -52,7 +53,15 @@ DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 720
 
 PAGE_TIMEOUT_MS = 60_000
-PRODUCT_LINK_TIMEOUT_MS = 15_000
+PRODUCT_LINK_TIMEOUT_MS = 5_000
+# Сколько ждать, пока карточка товара станет интерактивной (кнопка или опции).
+ADD_TO_CART_TIMEOUT_MS = 8_000
+# Пауза после выбора опции: Magento достраивает зависимые списки и кнопку.
+OPTIONS_SETTLE_MS = 500
+OPTION_PASSES = 4
+# Сколько товаров пробовать, если первый купить нельзя (только у дилера и т.п.).
+MAX_PRODUCT_ATTEMPTS = 3
+MAX_CATEGORY_ATTEMPTS = 2
 CART_CONFIRM_TIMEOUT_MS = 20_000
 CART_POLL_MS = 500
 CHECKOUT_TIMEOUT_MS = 90_000
@@ -66,13 +75,29 @@ LEFT JOIN videos v ON v.company_name = c.company_name
 WHERE v.company_name IS NULL
 """
 
-# Кнопки добавления в корзину Magento и типовых тем.
+# Кнопка «в корзину» на карточке товара (Magento Luma/Hyva). Кнопки в
+# листингах (button.tocart в form[data-role=tocart-form]) не используются:
+# по заданию 4 товар сначала открывается, а у товара с опциями такая кнопка
+# уводит на карточку, ничего не положив в корзину.
 ADD_TO_CART_SELECTORS = (
     "#product-addtocart-button",
-    "button.tocart",
-    "button.action.tocart",
+    "form#product_addtocart_form button[type='submit']",
+    "form[action*='checkout/cart/add']:not([data-role='tocart-form']) button[type='submit']",
     "button[name='add']",
     "input[name='add']",
+)
+PRODUCT_PAGE_SELECTOR = "form#product_addtocart_form, #product-addtocart-button"
+PRODUCT_FORM_SELECTOR = (
+    "form#product_addtocart_form, form[action*='checkout/cart/add']:not([data-role='tocart-form'])"
+)
+# Swatch-опции Luma (размер, цвет): .swatch-attribute > .swatch-option, выбранная — .selected.
+SWATCH_ATTRIBUTE_SELECTOR = (
+    ".product-info-main .swatch-attribute, #product_addtocart_form .swatch-attribute"
+)
+OPTION_CONTROL_SELECTORS = (
+    "form#product_addtocart_form select",
+    ".product-info-main .swatch-option",
+    "#product_addtocart_form .swatch-option",
 )
 PRODUCT_LINK_SELECTORS = (
     "a.product-item-link",
@@ -82,6 +107,36 @@ PRODUCT_LINK_SELECTORS = (
     ".product-item-info a",
     ".products-grid a[href]",
 )
+# Ссылки, которые не ведут на товар (сравнение, список желаний и т.п.).
+NOT_PRODUCT_PATH_RE = re.compile(
+    r"/(?:wishlist|catalog/product_compare|checkout|customer|review|sendfriend)/", re.IGNORECASE
+)
+# Категории из главного меню — когда на стартовой странице нет товаров.
+CATEGORY_LINK_SELECTORS = ("a.level-top[href]", ".navigation a[href]", "nav a[href]")
+NOT_CATEGORY_PATH_RE = re.compile(
+    r"customer|account|login|checkout|cart|wishlist|kontakt|contact|impressum|imprint"
+    r"|datenschutz|privacy|agb|faq|blog|newsletter",
+    re.IGNORECASE,
+)
+LINKS_JS = r"""
+(selectors) => {
+  const found = [];
+  for (const selector of selectors) {
+    let nodes = [];
+    try { nodes = document.querySelectorAll(selector); } catch (error) { continue; }
+    for (const link of nodes) {
+      const rect = link.getBoundingClientRect();
+      const style = getComputedStyle(link);
+      found.push({
+        href: link.href || '',
+        visible: rect.width > 0 && rect.height > 0 &&
+          style.visibility !== 'hidden' && style.display !== 'none',
+      });
+    }
+  }
+  return found;
+}
+"""
 SEARCH_INPUT_SELECTORS = (
     "input#search",
     "input[name='q']",
@@ -100,34 +155,100 @@ PROCEED_SELECTORS = (
     "button:has-text('Proceed to Checkout')",
     "a:has-text('Proceed to Checkout')",
 )
+# Кнопки «принять» известных менеджеров согласия. Открытый shadow DOM
+# (Usercentrics) локаторы Playwright проходят сами.
 COOKIE_BUTTON_SELECTORS = (
-    "#btn-cookie-allow",
-    "#onetrust-accept-btn-handler",
-    "[data-testid='uc-accept-all-button']",
+    "#btn-cookie-allow",                                      # Magento: cookie notice
+    ".amgdprcookie-button.-allow",                            # Amasty GDPR Cookie
+    "button.coi-banner__accept",                              # Cookie Information
+    "#onetrust-accept-btn-handler",                           # OneTrust
+    "[data-testid='uc-accept-all-button']",                   # Usercentrics
     "#usercentrics-root [data-testid='uc-accept-all-button']",
+    "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",  # Cookiebot
+    "#CybotCookiebotDialogBodyButtonAccept",
+    "#didomi-notice-agree-button",                            # Didomi
+    "a.cmpboxbtnyes",                                         # consentmanager
     "button#btn-cookie-allow",
     ".cc-btn.cc-allow",
     ".cc-allow",
 )
-COOKIE_CONTAINERS = (
-    "[class*='cookie' i]",
-    "[id*='cookie' i]",
-    "[class*='consent' i]",
-    "[id*='consent' i]",
-    "[role='dialog']",
-    "dialog",
+# Остальные баннеры — по тексту кнопки (JS RegExp, без учёта регистра).
+# Шаблоны целиком: «Alle ablehnen», «Auswahl akzeptieren», «Einstellungen»
+# не совпадают, поэтому отказ и настройки никогда не нажимаются.
+CONSENT_ACCEPT_PATTERNS = (
+    r"^(?:(?:alle|alles)\s+)?(?:cookies?\s+)?(?:akzeptieren|annehmen|zulassen|erlauben|zustimmen)"
+    r"(?:\s*(?:und|&)\s*(?:schließen|schliessen|fortfahren|weiter))?$",
+    r"^(?:accept|allow)(?:\s+all)?(?:\s+cookies)?(?:\s*(?:and|&)\s*(?:close|continue))?$",
+    r"^(?:einverstanden|ich stimme zu|ich bin einverstanden|i agree|agree|got it|ok|okay"
+    r"|verstanden|ok,? verstanden)!?$",
 )
-COOKIE_TEXTS = (
-    "Alle akzeptieren",
-    "Alles akzeptieren",
-    "Akzeptieren",
-    "Zustimmen",
-    "Einverstanden",
-    "Ich stimme zu",
-    "Accept all",
-    "Accept All",
-    "I agree",
+# Признак баннера у предка кнопки (кроме position: fixed/sticky и role=dialog).
+CONSENT_CONTAINER_HINT = (
+    r"cookie|consent|gdpr|dsgvo|privacy|cmp|usercentrics|cookiebot|onetrust|didomi|coi-"
 )
+# Баннер появляется через 1.5–2.5 с после DOMContentLoaded (замер на тестовых
+# магазинах), поэтому страница опрашивается, а не проверяется один раз.
+FIRST_OVERLAY_WAIT_MS = 6000
+OVERLAY_WAIT_MS = 2500
+OVERLAY_POLL_MS = 300
+CLICK_TIMEOUT_MS = 5000
+
+CONSENT_SCAN_JS = r"""
+([acceptPatterns, hintPattern, token]) => {
+  const accept = acceptPatterns.map(source => new RegExp(source, 'i'));
+  const hint = new RegExp(hintPattern, 'i');
+  const clickable = 'button, a, [role="button"], input[type="button"], input[type="submit"]';
+  const found = [];
+  const walk = root => {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) walk(el.shadowRoot);
+      if (el.matches(clickable)) found.push(el);
+    }
+  };
+  walk(document);
+  const visible = el => {
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' &&
+      style.display !== 'none' && style.opacity !== '0';
+  };
+  const parent = node => node.parentElement ||
+    (node.getRootNode && node.getRootNode().host) || null;
+  // Баннер: фиксированный слой, диалог или контейнер cookie/consent.
+  const inBanner = el => {
+    for (let node = el; node && node !== document.body && node !== document.documentElement;
+         node = parent(node)) {
+      const style = getComputedStyle(node);
+      if (style.position === 'fixed' || style.position === 'sticky') return true;
+      const role = node.getAttribute('role');
+      if (role === 'dialog' || role === 'alertdialog' ||
+          node.getAttribute('aria-modal') === 'true') return true;
+      const marker = (node.id || '') + ' ' +
+        (typeof node.className === 'string' ? node.className : '');
+      if (hint.test(marker)) return true;
+    }
+    return false;
+  };
+  const normalize = text => String(text || '').replace(/\s+/g, ' ').trim();
+  let best = null;
+  let bestScore = 0;
+  for (const el of found) {
+    const texts = [normalize(el.innerText || el.value || el.textContent),
+                   normalize(el.getAttribute('aria-label'))].filter(Boolean);
+    if (!texts.some(text => accept.some(re => re.test(text)))) continue;
+    if (!visible(el) || !inBanner(el)) continue;
+    // «Alle akzeptieren» предпочтительнее простого «Akzeptieren».
+    const score = texts.some(text => /\b(?:alle|alles|all)\b/i.test(text)) ? 2 : 1;
+    if (score > bestScore) {
+      best = el;
+      bestScore = score;
+    }
+  }
+  if (!best) return null;
+  best.setAttribute('data-qwfv-consent', token);
+  return normalize(best.innerText || best.value || best.getAttribute('aria-label')) || '?';
+}
+"""
 AGE_CONTAINERS = (
     "[id*='age-verification' i]",
     "[class*='age-verification' i]",
@@ -339,61 +460,73 @@ def ensure_address(conn, row, api_key):
 # --- Браузер: оверлеи, корзина, оформление ---------------------------------
 
 def _click_if_visible(page, locator) -> bool:
+    """Клик по первому видимому совпадению: скрытые копии (шаблоны окон) пропускаются."""
     try:
-        if locator.count() and locator.first.is_visible():
-            locator.first.click(timeout=1000)
-            page.wait_for_timeout(300)
-            return True
+        for index in range(min(locator.count(), 10)):
+            candidate = locator.nth(index)
+            if candidate.is_visible():
+                candidate.click(timeout=1000)
+                page.wait_for_timeout(300)
+                return True
     except PlaywrightError:
         pass
     return False
 
 
-def dismiss_overlays(page) -> None:
-    """Закрывает cookie-баннеры, согласия и age-gate (задание 4)."""
-    clicked_cookie = False
+_consent_tokens = itertools.count(1)
 
-    # Usercentrics и подобные виджеты: кнопка в открытом shadow DOM.
+
+def _accept_consent(page) -> bool:
+    """Один проход: кнопка известного менеджера согласия, затем «принять» по тексту."""
     for selector in COOKIE_BUTTON_SELECTORS:
         if _click_if_visible(page, page.locator(selector)):
-            clicked_cookie = True
+            log.info("consent banner accepted via %s", selector)
+            return True
+
+    token = "consent-%d" % next(_consent_tokens)
+    try:
+        label = page.evaluate(
+            CONSENT_SCAN_JS, [list(CONSENT_ACCEPT_PATTERNS), CONSENT_CONTAINER_HINT, token]
+        )
+    except PlaywrightError:
+        return False
+    if not label:
+        return False
+    button = page.locator('[data-qwfv-consent="%s"]' % token)
+    try:
+        button.click(timeout=2000)
+    except PlaywrightError:
+        try:
+            button.evaluate("el => el.click()")
+        except PlaywrightError:
+            return False
+    log.info("consent banner accepted: %r", label)
+    page.wait_for_timeout(300)
+    return True
+
+
+def dismiss_overlays(page, wait_ms=None) -> bool:
+    """Закрывает баннер согласия на cookie и age-gate (задание 4).
+
+    Баннер появляется не сразу, поэтому страница опрашивается до wait_ms
+    (по умолчанию OVERLAY_WAIT_MS). True — баннер согласия был закрыт.
+    """
+    wait_ms = OVERLAY_WAIT_MS if wait_ms is None else wait_ms
+    deadline = time.monotonic() + wait_ms / 1000
+    accepted = False
+    while True:
+        if _accept_consent(page):
+            accepted = True
             break
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(OVERLAY_POLL_MS)
+    _dismiss_age_gate(page)
+    return accepted
 
-    if not clicked_cookie:
-        for container_selector in COOKIE_CONTAINERS:
-            try:
-                containers = page.locator(container_selector)
-                count = min(containers.count(), 5)
-            except PlaywrightError:
-                continue
-            for index in range(count):
-                container = containers.nth(index)
-                try:
-                    if not container.is_visible():
-                        continue
-                except PlaywrightError:
-                    continue
-                for text in COOKIE_TEXTS:
-                    pattern = re.compile(r"^\s*%s\s*$" % re.escape(text), re.IGNORECASE)
-                    for role in ("button", "link"):
-                        if _click_if_visible(page, container.get_by_role(role, name=pattern)):
-                            clicked_cookie = True
-                            break
-                    if clicked_cookie:
-                        break
-                if clicked_cookie:
-                    break
-            if clicked_cookie:
-                break
 
-    if not clicked_cookie:
-        for text in COOKIE_TEXTS:
-            pattern = re.compile(r"^\s*%s\s*$" % re.escape(text), re.IGNORECASE)
-            if _click_if_visible(page, page.get_by_role("button", name=pattern)):
-                clicked_cookie = True
-                break
-
-    # Age-gate (алкоголь и т.п.): кликаем только внутри окна подтверждения возраста.
+def _dismiss_age_gate(page) -> None:
+    """Age-gate (алкоголь и т.п.): кликаем только внутри окна подтверждения возраста."""
     for selector in AGE_CONTAINERS:
         try:
             containers = page.locator(selector)
@@ -431,16 +564,29 @@ def is_cloudflare(page) -> bool:
 
 
 def _click_or_js(locator) -> bool:
-    """Клик, а при перехвате оверлеем — программный click через DOM."""
+    """Настоящий клик мышью; если его перехватывает оверлей — закрыть оверлеи и повторить.
+
+    Программный click через DOM — только крайний случай: он скрывает
+    незакрытый баннер, который потом перехватит клики сценария ввода адреса.
+    """
+    for attempt in range(2):
+        try:
+            locator.click(timeout=CLICK_TIMEOUT_MS)
+            return True
+        except PlaywrightError as exc:
+            if attempt == 0:
+                log.info(
+                    "click on %s failed (%s), closing overlays and retrying",
+                    locator,
+                    str(exc).splitlines()[0],
+                )
+                dismiss_overlays(locator.page)
+    log.warning("click on %s is still blocked, falling back to a DOM click", locator)
     try:
-        locator.click(timeout=5000)
+        locator.evaluate("el => el.click()")
         return True
     except PlaywrightError:
-        try:
-            locator.evaluate("el => el.click()")
-            return True
-        except PlaywrightError:
-            return False
+        return False
 
 
 def _wait_domcontentloaded(page, timeout_ms) -> None:
@@ -454,20 +600,47 @@ def _form_visible(page) -> bool:
     return address_entry.find_visible(page, address_entry.POSTCODE_SELECTORS) is not None
 
 
-def find_any(page, selectors):
-    """Первый элемент по селектору без требования видимости.
+def _collect_links(page, selectors, reject_path_re) -> list:
+    """Абсолютные ссылки этого же сайта: сначала видимые, затем скрытые, без повторов.
 
-    На главной Magento товарные плитки бывают скрыты (карусель, ленивая
-    загрузка), но href у них настоящий — перейти по нему достаточно.
+    Скрытые тоже годятся: на главной Magento плитки бывают в карусели или
+    ленивой загрузке, но href у них настоящий. Ссылки на другие сайты
+    (auto-eder.de → autouncle.de) отбрасываются.
     """
-    for selector in selectors:
-        try:
-            candidates = page.locator(selector)
-            if candidates.count():
-                return candidates.first
-        except PlaywrightError:
+    try:
+        found = page.evaluate(LINKS_JS, list(selectors))
+    except PlaywrightError:
+        return []
+    current = page.url.split("#", 1)[0]
+    ordered = [item["href"] for item in found if item.get("visible")]
+    ordered += [item["href"] for item in found if not item.get("visible")]
+    links = []
+    for href in ordered:
+        href = (href or "").split("#", 1)[0]
+        if not href.lower().startswith(("http://", "https://")) or href == current:
             continue
-    return None
+        path = urlsplit(href).path
+        if path in ("", "/") or reject_path_re.search(path):
+            continue
+        if not task4.host_matches(href, page.url) or href in links:
+            continue
+        links.append(href)
+    return links
+
+
+def product_links(page, wait_ms=0) -> list:
+    """Ссылки на товары на текущей странице; ждёт до wait_ms, пока они появятся."""
+    deadline = time.monotonic() + wait_ms / 1000
+    while True:
+        links = _collect_links(page, PRODUCT_LINK_SELECTORS, NOT_PRODUCT_PATH_RE)
+        if links or time.monotonic() >= deadline:
+            return links
+        page.wait_for_timeout(CART_POLL_MS)
+
+
+def category_links(page) -> list:
+    """Категории из главного меню (без аккаунта, корзины, Impressum и т.п.)."""
+    return _collect_links(page, CATEGORY_LINK_SELECTORS, NOT_CATEGORY_PATH_RE)
 
 
 def _search_for_product(page, page_timeout_ms) -> bool:
@@ -485,55 +658,93 @@ def _search_for_product(page, page_timeout_ms) -> bool:
         return False
 
 
-def _open_product_link(page, link, page_timeout_ms) -> bool:
-    """Переход по href надёжнее клика: плитка товара бывает вне viewport."""
-    href = (link.get_attribute("href") or "").strip()
-    if href and not href.lower().startswith(("javascript:", "#", "mailto:", "tel:")):
-        page.goto(urljoin(page.url, href), wait_until="domcontentloaded", timeout=page_timeout_ms)
-        return True
-    try:
-        link.click(timeout=5000)
-        _wait_domcontentloaded(page, page_timeout_ms)
-        return True
-    except PlaywrightError:
-        return False
+def find_product_candidates(page, page_timeout_ms=PAGE_TIMEOUT_MS) -> list:
+    """Товары для попыток: с текущей страницы, иначе из категории меню, иначе поиском."""
+    links = product_links(page, wait_ms=PRODUCT_LINK_TIMEOUT_MS)
+    if links:
+        return links
+    # Категория надёжнее поиска «a»: многие Magento требуют запрос от 3 символов,
+    # avantisport.de на него отвечает 410 Gone.
+    for category in category_links(page)[:MAX_CATEGORY_ATTEMPTS]:
+        try:
+            page.goto(category, wait_until="domcontentloaded", timeout=page_timeout_ms)
+        except PlaywrightError:
+            continue
+        dismiss_overlays(page)
+        links = product_links(page, wait_ms=PRODUCT_LINK_TIMEOUT_MS)
+        if links:
+            return links
+    if _search_for_product(page, page_timeout_ms):
+        return product_links(page, wait_ms=PRODUCT_LINK_TIMEOUT_MS)
+    return []
 
 
-def _select_required_options(page) -> None:
-    """По возможности выбирает обязательные опции товара (размер, цвет, ...)."""
-    forms = page.locator("form#product_addtocart_form, form[action*='checkout/cart/add']")
+def _select_options_once(page) -> int:
+    """Один проход выбора обязательных опций; возвращает, сколько выбрано."""
+    changed = 0
     try:
-        if not forms.count():
-            return
-        form = forms.first
-        for select in form.locator("select").all():
-            try:
-                if not select.is_visible() or (select.input_value() or "").strip():
+        forms = page.locator(PRODUCT_FORM_SELECTOR)
+        if forms.count():
+            form = forms.first
+            for select in form.locator("select").all():
+                try:
+                    if not select.is_visible() or (select.input_value() or "").strip():
+                        continue
+                    for option in select.locator("option:not([disabled])").all():
+                        value = (option.get_attribute("value") or "").strip()
+                        if value:
+                            select.select_option(value=value, timeout=2000)
+                            changed += 1
+                            break
+                except PlaywrightError:
                     continue
-                for option in select.locator("option").all():
-                    value = (option.get_attribute("value") or "").strip()
-                    if value:
-                        select.select_option(value=value)
+
+            radios = form.locator("input[type='radio']")
+            checked_groups = set(
+                radios.evaluate_all("els => els.filter(el => el.checked).map(el => el.name)")
+            )
+            for index in range(min(radios.count(), 50)):
+                radio = radios.nth(index)
+                try:
+                    name = radio.get_attribute("name") or ""
+                    if name in checked_groups or not radio.is_visible():
+                        continue
+                    radio.check(timeout=1000)
+                    checked_groups.add(name)
+                    changed += 1
+                except PlaywrightError:
+                    continue
+
+        attributes = page.locator(SWATCH_ATTRIBUTE_SELECTOR)
+        for index in range(min(attributes.count(), 10)):
+            attribute = attributes.nth(index)
+            try:
+                if not attribute.is_visible() or attribute.locator(".swatch-option.selected").count():
+                    continue
+                options = attribute.locator(".swatch-option:not(.disabled)")
+                for option_index in range(min(options.count(), 30)):
+                    option = options.nth(option_index)
+                    if option.is_visible():
+                        _click_or_js(option)
+                        changed += 1
                         break
             except PlaywrightError:
                 continue
-
-        seen_names = set()
-        radios = form.locator("input[type='radio']")
-        for index in range(min(radios.count(), 50)):
-            radio = radios.nth(index)
-            if not radio.is_visible():
-                continue
-            name = radio.get_attribute("name") or ""
-            if name in seen_names:
-                continue
-            seen_names.add(name)
-            try:
-                radio.check(timeout=1000)
-            except PlaywrightError:
-                pass
     except PlaywrightError:
         pass
+    return changed
+
+
+def _select_required_options(page) -> None:
+    """Выбирает обязательные опции товара (размер, цвет, …): <select>, radio, swatch.
+
+    Несколько проходов: зависимый список (например, «Farbe» после «Rahmenhöhe»)
+    Magento заполняет только после выбора предыдущей опции.
+    """
+    for _ in range(OPTION_PASSES):
+        if not _select_options_once(page):
+            return
+        page.wait_for_timeout(OPTIONS_SETTLE_MS)
 
 
 def find_add_to_cart(page, timeout_ms=0):
@@ -563,7 +774,8 @@ def open_product_to_checkout(page, url, page_timeout_ms=PAGE_TIMEOUT_MS) -> None
     response = page.goto(url, wait_until="domcontentloaded", timeout=page_timeout_ms)
     if response is not None and response.status in (401, 403, 429):
         raise CheckoutFlowError("company site blocked the request (HTTP %s)" % response.status)
-    dismiss_overlays(page)
+    # Первая страница сайта: менеджер согласия ещё загружается, ждём дольше.
+    dismiss_overlays(page, wait_ms=FIRST_OVERLAY_WAIT_MS)
     if is_cloudflare(page):
         raise CheckoutFlowError("blocked by Cloudflare")
 
@@ -571,32 +783,69 @@ def open_product_to_checkout(page, url, page_timeout_ms=PAGE_TIMEOUT_MS) -> None
     if platform not in ("magento", "unknown"):
         raise CheckoutFlowError("not a Magento shop (platform: %s)" % platform)
 
-    if find_add_to_cart(page) is None:
-        link = address_entry.find_visible(
-            page, PRODUCT_LINK_SELECTORS, timeout_ms=PRODUCT_LINK_TIMEOUT_MS
-        ) or find_any(page, PRODUCT_LINK_SELECTORS)
-        if link is None:
-            _search_for_product(page, page_timeout_ms)
-            link = address_entry.find_visible(
-                page, PRODUCT_LINK_SELECTORS, timeout_ms=PRODUCT_LINK_TIMEOUT_MS
-            ) or find_any(page, PRODUCT_LINK_SELECTORS)
-        if link is not None:
-            _open_product_link(page, link, page_timeout_ms)
-            _wait_domcontentloaded(page, page_timeout_ms)
-            dismiss_overlays(page)
-
-    add_button = find_add_to_cart(page, timeout_ms=10_000)
-    if add_button is None:
-        raise CheckoutFlowError("add-to-cart button was not found on %s" % page.url)
-
-    _select_required_options(page)
-    add_button = find_add_to_cart(page, timeout_ms=5_000) or add_button
-    # Клик может сразу увести на /checkout/cart/ — это не ошибка.
-    _click_or_js(add_button)
-    if not wait_for_cart(page):
-        raise CheckoutFlowError("the cart was not confirmed after clicking add-to-cart")
-
+    add_product_to_cart(page, page_timeout_ms=page_timeout_ms)
     go_to_checkout(page, page_timeout_ms=page_timeout_ms)
+
+
+def is_product_page(page) -> bool:
+    try:
+        return page.locator(PRODUCT_PAGE_SELECTOR).count() > 0
+    except PlaywrightError:
+        return False
+
+
+def _add_on_product_page(page):
+    """Опции → «в корзину» → проверка корзины. None — успех, иначе причина отказа."""
+    # Форма товара становится интерактивной не сразу (configurable.js, Alpine):
+    # ждём кнопку или элементы выбора опций.
+    address_entry.find_visible(
+        page, ADD_TO_CART_SELECTORS + OPTION_CONTROL_SELECTORS, timeout_ms=ADD_TO_CART_TIMEOUT_MS
+    )
+    # Опции — до поиска видимой кнопки: на autolockde.de она скрыта, пока опция не выбрана.
+    _select_required_options(page)
+    button = find_add_to_cart(page, timeout_ms=OPTIONS_SETTLE_MS * 4)
+    if button is None:
+        return "add-to-cart button not found"
+    # Клик может сразу увести на /checkout/cart/ — это не ошибка.
+    _click_or_js(button)
+    if not wait_for_cart(page):
+        return "the cart was not confirmed after clicking add-to-cart"
+    return None
+
+
+def add_product_to_cart(page, page_timeout_ms=PAGE_TIMEOUT_MS) -> None:
+    """Задание 4: со страницы товара — «в корзину»; из листинга/с главной сначала
+    открыть товар; выбрать обязательные опции (размер, цвет, …).
+
+    Если товар купить нельзя (только у дилера, нужен вход), пробуется следующий.
+    """
+    start_url = page.url
+    failures = []
+    if is_product_page(page):
+        reason = _add_on_product_page(page)
+        if reason is None:
+            return
+        failures.append("%s: %s" % (page.url, reason))
+
+    # Поиск товаров уходит в категории и поиск — в ошибке нужна стартовая страница.
+    candidates = find_product_candidates(page, page_timeout_ms)
+    if not candidates and not failures:
+        raise CheckoutFlowError(
+            "no product link was found on %s (menu categories and search included)" % start_url
+        )
+    for url in candidates[:MAX_PRODUCT_ATTEMPTS]:
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=page_timeout_ms)
+        except PlaywrightError as exc:
+            failures.append("%s: %s" % (url, str(exc).splitlines()[0]))
+            continue
+        dismiss_overlays(page)
+        reason = _add_on_product_page(page)
+        if reason is None:
+            return
+        failures.append("%s: %s" % (url, reason))
+        log.info("could not add %s to the cart: %s", url, reason)
+    raise CheckoutFlowError("no product could be added to the cart (%s)" % "; ".join(failures))
 
 
 def go_to_checkout(page, page_timeout_ms=PAGE_TIMEOUT_MS) -> None:
@@ -624,6 +873,9 @@ def go_to_checkout(page, page_timeout_ms=PAGE_TIMEOUT_MS) -> None:
             )
 
     controls = address_entry.wait_for_address_form(page, timeout_ms=CHECKOUT_TIMEOUT_MS)
+    # Баннер согласия на самой странице чекаута (Amasty и др.) перехватывает
+    # клики сценария ввода адреса; запись начинается сразу после этой функции.
+    dismiss_overlays(page)
     try:
         controls["postcode"].scroll_into_view_if_needed(timeout=5000)
         controls["street"].scroll_into_view_if_needed(timeout=5000)
