@@ -27,8 +27,8 @@ jobs:
         with:
           python-version: "3.9.13"
       - run: pip install "pytest>=7,<9" "requests>=2.28,<3"
-      # .env не хранится в git: для CI создаём свой, с тестовым паролем.
-      - run: printf 'DB_NAME=videos\nDB_USER=videos\nDB_PASSWORD=ci-password\n' > .env
+      # .env не хранится в git: для CI создаём свой, с тестовыми паролем и ключом ссылок.
+      - run: printf 'DB_NAME=videos\nDB_USER=videos\nDB_PASSWORD=ci-password\nVIDEO_LINK_SECRET=ci-secret\n' > .env
       - run: docker compose up --build -d
       - name: Wait for web service
         run: |
