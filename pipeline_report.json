@@ -1,0 +1,111 @@
+{
+  "run_id": 18,
+  "status": "completed",
+  "total": 9,
+  "summary": {
+    "enrich": {
+      "done": 6,
+      "skipped": 0,
+      "failed": 3,
+      "blocked": 0
+    },
+    "record": {
+      "done": 2,
+      "skipped": 1,
+      "failed": 3,
+      "blocked": 3
+    },
+    "link": {
+      "done": 3,
+      "skipped": 0,
+      "failed": 0,
+      "blocked": 6
+    }
+  },
+  "companies": [
+    {
+      "company_name": "artflash",
+      "stages": {
+        "enrich": "done",
+        "record": "failed",
+        "link": "blocked"
+      },
+      "error": "no video was uploaded, status=4"
+    },
+    {
+      "company_name": "auto-eder",
+      "stages": {
+        "enrich": "failed",
+        "record": "blocked",
+        "link": "blocked"
+      },
+      "error": "transport/API error"
+    },
+    {
+      "company_name": "auto724",
+      "stages": {
+        "enrich": "failed",
+        "record": "blocked",
+        "link": "blocked"
+      },
+      "error": "status=1"
+    },
+    {
+      "company_name": "atlanta-bikes",
+      "stages": {
+        "enrich": "done",
+        "record": "failed",
+        "link": "blocked"
+      },
+      "error": "no video was uploaded, status=4"
+    },
+    {
+      "company_name": "aquaterra24",
+      "stages": {
+        "enrich": "done",
+        "record": "done",
+        "link": "done"
+      },
+      "video_url": "http://127.0.0.1:8000/media/aquaterra24.webm",
+      "watch_url": "http://localhost:8000/watch?id=bcf56d45b85df289d6260169e74280f4a56cee1c9dd358eae54444448300b076"
+    },
+    {
+      "company_name": "autolockde",
+      "stages": {
+        "enrich": "failed",
+        "record": "blocked",
+        "link": "blocked"
+      },
+      "error": "status=1"
+    },
+    {
+      "company_name": "autozubehoer-klemm",
+      "stages": {
+        "enrich": "done",
+        "record": "skipped",
+        "link": "done"
+      },
+      "video_url": "http://127.0.0.1:8000/media/autozubehoer-klemm.webm",
+      "watch_url": "http://localhost:8000/watch?id=9b5a0a313a1baa97d65d570bc7a243f0a6698f27f4972b265923447d9543a7da"
+    },
+    {
+      "company_name": "avantisport",
+      "stages": {
+        "enrich": "done",
+        "record": "failed",
+        "link": "blocked"
+      },
+      "error": "no video was uploaded, status=4"
+    },
+    {
+      "company_name": "artenia",
+      "stages": {
+        "enrich": "done",
+        "record": "done",
+        "link": "done"
+      },
+      "video_url": "http://127.0.0.1:8000/media/artenia.webm",
+      "watch_url": "http://localhost:8000/watch?id=3ae307c166e03d787859d51baac42f9e2fbee0ae03b15431fb95f4ec2d41f7c2"
+    }
+  ]
+}

@@ -14,7 +14,9 @@ Apache и PostgreSQL работают только внутри контейне
 | `docker-compose.yml` | сервисы `web`, `worker` и `db`, тома `db_data` и `uploads`, healthcheck базы |
 | `worker.py` | фоновая zoom-обработка: берёт видео со статусом `pending`, пишет результат в PostgreSQL |
 | `apply_zoom.py` | рендер zoom по sidecar `<видео>.zoom.json` через ffmpeg `zoompan` |
-| `schema.sql` | таблица `companies` (импорт из CSV и обогащение Impressum; `link_token`, `video_opened`) |
+| `schema.sql` | таблица `companies` (импорт из CSV и обогащение Impressum; `link_token`, `video_opened`), таблицы `pipeline_state` и `pipeline_runs` |
+| `run_pipeline.py` | оркестратор: проводит компании через `enrich → record → link`, пишет `pipeline_report.json` |
+| `pipeline.py` | модель этапов: гейты, план, переходы состояний, отчёт |
 | `make_video_links.py` | генерация, сохранение и вывод ссылок `/watch?id=<token>` на видео компаний |
 | `impressum.py` | извлечение текста Impressum, обрезка под бюджет токенов, клиент DeepSeek |
 | `enrich_companies.py` | обогащение компаний: поиск Impressum, извлечение реквизитов, запись в PostgreSQL |
@@ -475,3 +477,105 @@ curl.exe -i "http://127.0.0.1:8000/watch?id=wrong"           # 404
 curl.exe -i "http://127.0.0.1:8000/watch?id=<token>"         # 200, HTML с <video controls>
 curl.exe http://127.0.0.1:8000/companies                    # video_opened у каждой компании
 ```
+
+## Весь путь одной командой: `run_pipeline.py`
+
+`run_pipeline.py` проводит каждую компанию из PostgreSQL через три этапа и выдаёт готовую ссылку `/watch?id=…`:
+
+| Этап | Инструмент | Нужен, если | Успех (проверяется по базе) |
+|---|---|---|---|
+| `enrich` | `enrich_companies.py` | адрес неполный или `companies.status` не `0` | адрес полный или `status = 0` |
+| `record` | `capture_address_video.py` | нет строки в `videos` | есть `videos.video_url` |
+| `link` | `make_video_links.py` | видео есть, `link_token` пуст | `link_token` заполнен |
+
+Инструменты запускаются как есть, с `--company`. Код возврата `0` успехом не считается: после каждого
+этапа строка компании перечитывается из базы. Компания, у которой уже есть видео и ссылка, пропускается целиком.
+
+`enrich_companies.py` хранит найденный адрес в `postal_address` и `raw_json`. Пустые колонки
+`postcode/city/street/house_no` заполняет `capture_address_video.py` на этапе `record`.
+
+### Запуск пайплайна
+
+Нужны запущенный `docker compose up --build` (таблицы `pipeline_state` и `pipeline_runs` создаются при старте
+сервиса из `schema.sql`), расширение QWFV и заполненный `.env`: `DB_*`, `DEEPSEEK_API_KEY`,
+`VIDEO_LINK_SECRET`, `VIDEO_BASE_URL`. Скрипт запускается на хосте: этапу `record` нужен браузер с окном.
+
+```powershell
+python run_pipeline.py --dry-run                 # только показать план: без записи в базу, браузера и DeepSeek
+python run_pipeline.py                           # все компании
+python run_pipeline.py --company "ACME GmbH"
+python run_pipeline.py --limit 5 --workers 3
+python run_pipeline.py --from-stage record       # без enrich
+```
+
+| Флаг | Назначение | `.env` |
+|---|---|---|
+| `--company` | одна компания | |
+| `--limit N` | не более N компаний | |
+| `--stages` | какие этапы выполнять, через запятую | `PIPELINE_STAGES` |
+| `--from-stage` | убрать этапы до указанного | |
+| `--force` | выполнить все этапы выбранных компаний заново | |
+| `--force-stage` | выполнить заново только указанный этап | |
+| `--retries N` | повторы временного сбоя (по умолчанию 1), паузы 2 с, 4 с, … | `PIPELINE_RETRIES` |
+| `--stop-on-first` | остановить запуск после первого сбоя | `PIPELINE_STOP_ON_FIRST` |
+| `--workers N` | параллельные `enrich`; `record` и `link` всегда идут по одному | `PIPELINE_WORKERS` |
+| `--dry-run` | показать план и записать его в отчёт | |
+| `--output` | файл отчёта (по умолчанию `pipeline_report.json`) | `PIPELINE_OUTPUT` |
+| `--env-file` | путь к `.env` | `PIPELINE_ENV_FILE` (только из окружения) |
+
+### Состояния, повторы и возобновление
+
+Состояние каждого этапа хранится в `pipeline_state`: `pending → running → done | failed | skipped`.
+`companies.status` по-прежнему описывает только результат обогащения.
+
+- `done` и `skipped` не выполняются снова. После Ctrl-C или сбоя повторный запуск продолжает с незавершённых этапов.
+- `failed` повторяется при следующем запуске. Внутри одного запуска повторяются только временные сбои
+  (`companies.status = 4`).
+- После сбоя следующие этапы компании получают `skipped` с `detail.reason = "blocked"`, а пакет переходит
+  к следующей компании. Это тоже завершённое состояние: когда причина сбоя устранена, запустите
+  `python run_pipeline.py --company "ACME GmbH" --force`.
+- `--force-stage` возвращает зависимые этапы в `pending`, если результат этапа изменился: их выполнит следующий запуск.
+- `capture_address_video.py` не перезаписывает готовое видео, поэтому `record` с `--force` для такой компании
+  получает `skipped`.
+
+### Отчёт
+
+`pipeline_report.json` записывается в конце каждого запуска, в том числе прерванного и `--dry-run`:
+
+```json
+{
+  "run_id": 7,
+  "status": "completed",
+  "total": 2,
+  "summary": {
+    "enrich": {"done": 0, "skipped": 1, "failed": 1, "blocked": 0},
+    "record": {"done": 1, "skipped": 0, "failed": 0, "blocked": 1},
+    "link": {"done": 1, "skipped": 0, "failed": 0, "blocked": 1}
+  },
+  "companies": [
+    {
+      "company_name": "ACME GmbH",
+      "stages": {"enrich": "skipped", "record": "done", "link": "done"},
+      "video_url": "http://localhost:8000/media/ACME_GmbH.webm",
+      "watch_url": "http://localhost:8000/watch?id=6f9c2f1a3b…"
+    },
+    {
+      "company_name": "Broken GmbH",
+      "stages": {"enrich": "failed", "record": "blocked", "link": "blocked"},
+      "error": "transport/API error"
+    }
+  ]
+}
+```
+
+| Значение | Смысл |
+|---|---|
+| `done` | этап выполнен (в этом или в одном из прошлых запусков) |
+| `skipped` | этап не нужен: результат уже есть либо у компании нет сайта (`companies.status = 5`) |
+| `failed` | этап не удался, причина — в `error` |
+| `blocked` | этап не запускался из-за сбоя предыдущего; сам сбоем не считается |
+| `pending` | этап ещё не выполнялся; в `--dry-run` — будет выполнен |
+
+`status` запуска: `completed`, `aborted` (Ctrl-C или `--stop-on-first`) или `dry-run`. Тот же `summary` хранится
+в `pipeline_runs.summary`. По ходу работы в консоль выводится строка `компания / этап / состояние`.
+Подробная причина сбоя `record` — в логе `capture_address_video.py` выше этой строки.
